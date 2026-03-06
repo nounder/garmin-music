@@ -1,0 +1,552 @@
+const std = @import("std");
+
+pub const c = @cImport({
+    @cInclude("stdlib.h");
+    @cInclude("libmtp.h");
+});
+
+pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !u8 {
+    if (args.len < 2) {
+        try printUsage(stdout);
+        return 0;
+    }
+
+    c.LIBMTP_Init();
+
+    if (std.mem.eql(u8, args[1], "doctor")) {
+        try cmdDoctor(stdout, stderr);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "tracks")) {
+        try withDevice(stdout, stderr, cmdTracks);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "upload")) {
+        try withDeviceAndArgs(args[2..], stdout, stderr, cmdUpload);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[1], "playlist")) {
+        try cmdPlaylist(allocator, args[2..], stdout, stderr);
+        return 0;
+    }
+
+    try stderr.print("Unknown command: {s}\n\n", .{args[1]});
+    try printUsage(stdout);
+    return 1;
+}
+
+fn printUsage(stdout: anytype) !void {
+    try stdout.writeAll(
+        \\Usage:
+        \\  garmin-music doctor
+        \\  garmin-music tracks
+        \\  garmin-music upload <file> [file...]
+        \\  garmin-music playlist list-files
+        \\  garmin-music playlist write-file <playlist-name> <file-id|filename> [more...]
+        \\  garmin-music playlist delete-file <playlist-file-id|playlist-filename>
+        \\
+    );
+}
+
+fn cmdDoctor(stdout: anytype, stderr: anytype) !void {
+    const maybe_device = openFirstDevice();
+    if (maybe_device == null) {
+        try stderr.writeAll("No Garmin/MTP device found.\n");
+        return;
+    }
+    const device = maybe_device.?;
+    defer c.LIBMTP_Release_Device(device);
+
+    const manufacturer_ptr = c.LIBMTP_Get_Manufacturername(device);
+    const model_ptr = c.LIBMTP_Get_Modelname(device);
+    const version_ptr = c.LIBMTP_Get_Deviceversion(device);
+    defer if (manufacturer_ptr != null) c.free(manufacturer_ptr);
+    defer if (model_ptr != null) c.free(model_ptr);
+    defer if (version_ptr != null) c.free(version_ptr);
+
+    try stdout.print("Manufacturer: {s}\n", .{cString(manufacturer_ptr)});
+    try stdout.print("Model: {s}\n", .{cString(model_ptr)});
+    try stdout.print("Version: {s}\n", .{cString(version_ptr)});
+}
+
+fn cmdTracks(device: *c.LIBMTP_mtpdevice_t, _: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    const music = try findMusicFolder(device, stderr);
+    var files = c.LIBMTP_Get_Filelisting_With_Callback(device, null, null);
+    defer destroyFileList(files);
+
+    while (files != null) : (files = files.*.next) {
+        if (files.*.parent_id == music.folder_id and files.*.filename != null and !isPlaylistFile(cString(files.*.filename))) {
+            try stdout.print("{d} {s}\n", .{ files.*.item_id, cString(files.*.filename) });
+        }
+    }
+}
+
+fn cmdUpload(device: *c.LIBMTP_mtpdevice_t, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len == 0) {
+        try stderr.writeAll("upload requires at least one file\n");
+        return error.InvalidArguments;
+    }
+
+    const music = try findMusicFolder(device, stderr);
+
+    for (args) |path| {
+        try uploadLocalFile(device, music, path, null, stdout, stderr);
+    }
+}
+
+fn cmdPlaylist(allocator: std.mem.Allocator, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len == 0) {
+        try stderr.writeAll("playlist requires a subcommand\n");
+        return error.InvalidArguments;
+    }
+
+    if (std.mem.eql(u8, args[0], "list-files")) {
+        try withDeviceAndArgs(args[1..], stdout, stderr, cmdPlaylistListFiles);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "delete-file")) {
+        try withDeviceAndArgs(args[1..], stdout, stderr, cmdPlaylistDeleteFile);
+        return;
+    }
+    if (std.mem.eql(u8, args[0], "write-file")) {
+        try withDeviceAndAllocArgs(allocator, args[1..], stdout, stderr, cmdPlaylistWriteFile);
+        return;
+    }
+
+    try stderr.print("Unknown playlist subcommand: {s}\n", .{args[0]});
+    return error.InvalidArguments;
+}
+
+fn cmdPlaylistListFiles(device: *c.LIBMTP_mtpdevice_t, _: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    const music = try findMusicFolder(device, stderr);
+    var files = c.LIBMTP_Get_Filelisting_With_Callback(device, null, null);
+    var found = false;
+    defer destroyFileList(files);
+
+    while (files != null) : (files = files.*.next) {
+        if (files.*.parent_id == music.folder_id and files.*.filename != null and isPlaylistFile(cString(files.*.filename))) {
+            found = true;
+            try stdout.print("{d} {s} ({d} bytes)\n", .{
+                files.*.item_id,
+                cString(files.*.filename),
+                files.*.filesize,
+            });
+        }
+    }
+
+    if (!found) {
+        try stdout.writeAll("No playlist files in /Music.\n");
+    }
+}
+
+fn cmdPlaylistDeleteFile(device: *c.LIBMTP_mtpdevice_t, args: []const []const u8, stdout: anytype, stderr: anytype) !void {
+    if (args.len != 1) {
+        try stderr.writeAll("playlist delete-file requires exactly one argument\n");
+        return error.InvalidArguments;
+    }
+
+    const file = try findPlaylistFile(device, args[0], stderr);
+    defer c.LIBMTP_destroy_file_t(file);
+
+    if (c.LIBMTP_Delete_Object(device, file.*.item_id) != 0) {
+        c.LIBMTP_Dump_Errorstack(device);
+        c.LIBMTP_Clear_Errorstack(device);
+        return error.DeleteFailed;
+    }
+
+    try stdout.print("Deleted playlist file {d}: {s}\n", .{ file.*.item_id, cString(file.*.filename) });
+}
+
+fn cmdPlaylistWriteFile(
+    allocator: std.mem.Allocator,
+    device: *c.LIBMTP_mtpdevice_t,
+    args: []const []const u8,
+    stdout: anytype,
+    stderr: anytype,
+) !void {
+    if (args.len < 2) {
+        try stderr.writeAll("playlist write-file requires a name and at least one track\n");
+        return error.InvalidArguments;
+    }
+
+    const music = try findMusicFolder(device, stderr);
+    const playlist_filename = try normalizePlaylistFilename(allocator, args[0]);
+    defer allocator.free(playlist_filename);
+
+    const existing = findPlaylistFileMaybe(device, playlist_filename);
+    if (existing) |file| {
+        defer c.LIBMTP_destroy_file_t(file);
+        if (c.LIBMTP_Delete_Object(device, file.*.item_id) != 0) {
+            c.LIBMTP_Dump_Errorstack(device);
+            c.LIBMTP_Clear_Errorstack(device);
+            return error.DeleteFailed;
+        }
+    }
+
+    const payload = try buildPlaylistPayload(allocator, device, args[1..], stderr);
+    defer allocator.free(payload);
+
+    const temp_path = try writeTempPlaylistFile(allocator, playlist_filename, payload);
+    defer allocator.free(temp_path);
+    defer std.fs.deleteFileAbsolute(temp_path) catch {};
+
+    const remote_name = try std.heap.c_allocator.dupeZ(u8, playlist_filename);
+    const local_name = try std.heap.c_allocator.dupeZ(u8, temp_path);
+    defer std.heap.c_allocator.free(local_name);
+
+    const file = c.LIBMTP_new_file_t() orelse return error.OutOfMemory;
+    defer c.LIBMTP_destroy_file_t(file);
+
+    file.*.filesize = payload.len;
+    file.*.filename = remote_name.ptr;
+    file.*.filetype = c.LIBMTP_FILETYPE_UNKNOWN;
+    file.*.parent_id = music.folder_id;
+    file.*.storage_id = music.storage_id;
+
+    if (c.LIBMTP_Send_File_From_File(device, local_name.ptr, file, null, null) != 0) {
+        c.LIBMTP_Dump_Errorstack(device);
+        c.LIBMTP_Clear_Errorstack(device);
+        return error.UploadFailed;
+    }
+
+    try stdout.print("Uploaded playlist file {d} to /Music: {s}\n", .{ file.*.item_id, playlist_filename });
+}
+
+fn uploadLocalFile(
+    device: *c.LIBMTP_mtpdevice_t,
+    music: FolderInfo,
+    path: []const u8,
+    remote_name_override: ?[]const u8,
+    stdout: anytype,
+    stderr: anytype,
+) !void {
+    const stat = try statPath(path);
+    const basename = remote_name_override orelse std.fs.path.basename(path);
+
+    const zpath = try std.heap.c_allocator.dupeZ(u8, path);
+    defer std.heap.c_allocator.free(zpath);
+
+    const zname = try std.heap.c_allocator.dupeZ(u8, basename);
+    const file = c.LIBMTP_new_file_t() orelse return error.OutOfMemory;
+    defer c.LIBMTP_destroy_file_t(file);
+
+    file.*.filesize = stat.size;
+    file.*.filename = zname.ptr;
+    file.*.filetype = guessFileType(basename);
+    file.*.parent_id = music.folder_id;
+    file.*.storage_id = music.storage_id;
+
+    if (c.LIBMTP_Send_File_From_File(device, zpath.ptr, file, null, null) != 0) {
+        try stderr.print("Upload failed for {s}\n", .{path});
+        c.LIBMTP_Dump_Errorstack(device);
+        c.LIBMTP_Clear_Errorstack(device);
+        return error.UploadFailed;
+    }
+
+    try stdout.print("Uploaded {s} as {s}\n", .{ path, basename });
+}
+
+fn buildPlaylistPayload(
+    allocator: std.mem.Allocator,
+    device: *c.LIBMTP_mtpdevice_t,
+    track_refs: []const []const u8,
+    stderr: anytype,
+) ![]u8 {
+    var list = std.ArrayList(u8).empty;
+    errdefer list.deinit(allocator);
+
+    for (track_refs, 0..) |track_ref, index| {
+        const file_id = try resolveFileId(device, track_ref, stderr);
+        const file = c.LIBMTP_Get_Filemetadata(device, file_id) orelse {
+            c.LIBMTP_Clear_Errorstack(device);
+            return error.TrackNotFound;
+        };
+        defer c.LIBMTP_destroy_file_t(file);
+
+        if (file.*.filename == null) return error.TrackNotFound;
+
+        try list.appendSlice(allocator, cString(file.*.filename));
+        if (index + 1 < track_refs.len) {
+            try list.appendSlice(allocator, "\r\n");
+        }
+    }
+
+    return list.toOwnedSlice(allocator);
+}
+
+fn writeTempPlaylistFile(allocator: std.mem.Allocator, filename: []const u8, payload: []const u8) ![]u8 {
+    const temp_name = try std.fmt.allocPrint(allocator, "/tmp/garmin-{d}-{s}", .{
+        std.time.timestamp(),
+        std.fs.path.basename(filename),
+    });
+    errdefer allocator.free(temp_name);
+
+    const file = try std.fs.createFileAbsolute(temp_name, .{ .truncate = true });
+    defer file.close();
+    try file.writeAll(payload);
+
+    return temp_name;
+}
+
+const FolderInfo = struct {
+    folder_id: u32,
+    storage_id: u32,
+};
+
+fn findMusicFolder(device: *c.LIBMTP_mtpdevice_t, stderr: anytype) !FolderInfo {
+    if (c.LIBMTP_Get_Storage(device, c.LIBMTP_STORAGE_SORTBY_NOTSORTED) != 0) {
+        try stderr.writeAll("Could not enumerate device storage.\n");
+        c.LIBMTP_Dump_Errorstack(device);
+        c.LIBMTP_Clear_Errorstack(device);
+        return error.NoMusicFolder;
+    }
+
+    const root = c.LIBMTP_Get_Folder_List(device);
+    if (root == null) {
+        c.LIBMTP_Clear_Errorstack(device);
+        if (try inferMusicFolderFromFiles(device, stderr)) |folder| {
+            return folder;
+        }
+        try stderr.writeAll("Could not enumerate device folders.\n");
+        return error.NoMusicFolder;
+    }
+    defer c.LIBMTP_destroy_folder_t(root);
+
+    if (findFolderRecursive(root, "Music")) |folder| {
+        return .{
+            .folder_id = folder.folder_id,
+            .storage_id = folder.storage_id,
+        };
+    }
+
+    if (try inferMusicFolderFromFiles(device, stderr)) |folder| {
+        return folder;
+    }
+
+    try stderr.writeAll("Could not find /Music on the device.\n");
+    return error.NoMusicFolder;
+}
+
+fn findFolderRecursive(folder: ?*c.LIBMTP_folder_t, wanted: []const u8) ?c.LIBMTP_folder_t {
+    var current = folder;
+    while (current) |node| : (current = node.*.sibling) {
+        if (node.*.name != null and std.mem.eql(u8, cString(node.*.name), wanted)) {
+            return node.*;
+        }
+        if (findFolderRecursive(node.*.child, wanted)) |match| {
+            return match;
+        }
+    }
+    return null;
+}
+
+fn inferMusicFolderFromFiles(device: *c.LIBMTP_mtpdevice_t, stderr: anytype) !?FolderInfo {
+    var files = c.LIBMTP_Get_Filelisting_With_Callback(device, null, null);
+    defer destroyFileList(files);
+
+    var best_parent: u32 = 0;
+    var best_storage: u32 = 0;
+    var best_count: usize = 0;
+
+    while (files != null) : (files = files.*.next) {
+        if (files.*.filename == null) continue;
+        if (!isAudioFile(cString(files.*.filename))) continue;
+
+        const parent = files.*.parent_id;
+        var count: usize = 0;
+
+        var probe = files;
+        while (probe != null) : (probe = probe.*.next) {
+            if (probe.*.filename == null) continue;
+            if (probe.*.parent_id == parent and isAudioFile(cString(probe.*.filename))) {
+                count += 1;
+            }
+        }
+
+        if (count > best_count) {
+            best_count = count;
+            best_parent = parent;
+            best_storage = files.*.storage_id;
+        }
+    }
+
+    if (best_parent != 0) {
+        try stderr.print("Falling back to inferred Music folder id {d} from existing audio files.\n", .{best_parent});
+        return .{
+            .folder_id = best_parent,
+            .storage_id = best_storage,
+        };
+    }
+
+    return null;
+}
+
+fn resolveFileId(device: *c.LIBMTP_mtpdevice_t, value: []const u8, stderr: anytype) !u32 {
+    if (std.fmt.parseUnsigned(u32, value, 10)) |parsed| {
+        return parsed;
+    } else |_| {}
+
+    var files = c.LIBMTP_Get_Filelisting_With_Callback(device, null, null);
+    defer destroyFileList(files);
+
+    const needle = std.fs.path.basename(value);
+    while (files != null) : (files = files.*.next) {
+        if (files.*.filename != null and std.ascii.eqlIgnoreCase(cString(files.*.filename), needle)) {
+            return files.*.item_id;
+        }
+    }
+
+    try stderr.print("Could not resolve file on device: {s}\n", .{value});
+    return error.TrackNotFound;
+}
+
+fn findPlaylistFile(device: *c.LIBMTP_mtpdevice_t, value: []const u8, stderr: anytype) !*c.LIBMTP_file_t {
+    return findPlaylistFileMaybe(device, value) orelse {
+        try stderr.print("Playlist file not found: {s}\n", .{value});
+        return error.PlaylistNotFound;
+    };
+}
+
+fn findPlaylistFileMaybe(device: *c.LIBMTP_mtpdevice_t, value: []const u8) ?*c.LIBMTP_file_t {
+    const music = findMusicFolder(device, std.io.null_writer) catch return null;
+
+    if (std.fmt.parseUnsigned(u32, value, 10)) |wanted_id| {
+        const file = c.LIBMTP_Get_Filemetadata(device, wanted_id) orelse {
+            c.LIBMTP_Clear_Errorstack(device);
+            return null;
+        };
+        if (file.*.parent_id == music.folder_id and file.*.filename != null and isPlaylistFile(cString(file.*.filename))) {
+            return file;
+        }
+        c.LIBMTP_destroy_file_t(file);
+        return null;
+    } else |_| {}
+
+    const normalized = normalizePlaylistFilename(std.heap.c_allocator, value) catch return null;
+    defer std.heap.c_allocator.free(normalized);
+
+    var files = c.LIBMTP_Get_Filelisting_With_Callback(device, null, null);
+    defer destroyFileList(files);
+
+    while (files != null) : (files = files.*.next) {
+        if (files.*.parent_id != music.folder_id or files.*.filename == null) continue;
+        const name = cString(files.*.filename);
+        if (!isPlaylistFile(name)) continue;
+        if (std.ascii.eqlIgnoreCase(name, value) or std.ascii.eqlIgnoreCase(name, normalized)) {
+            return c.LIBMTP_Get_Filemetadata(device, files.*.item_id);
+        }
+    }
+
+    return null;
+}
+
+fn destroyFileList(files: ?*c.LIBMTP_file_t) void {
+    var current = files;
+    while (current) |node| {
+        const next = node.*.next;
+        node.*.next = null;
+        c.LIBMTP_destroy_file_t(node);
+        current = next;
+    }
+}
+
+fn guessFileType(name: []const u8) c.LIBMTP_filetype_t {
+    if (std.ascii.endsWithIgnoreCase(name, ".mp3")) return c.LIBMTP_FILETYPE_MP3;
+    if (std.ascii.endsWithIgnoreCase(name, ".m4a")) return c.LIBMTP_FILETYPE_M4A;
+    if (std.ascii.endsWithIgnoreCase(name, ".m4b")) return c.LIBMTP_FILETYPE_M4A;
+    if (std.ascii.endsWithIgnoreCase(name, ".wav")) return c.LIBMTP_FILETYPE_WAV;
+    if (std.ascii.endsWithIgnoreCase(name, ".aac")) return c.LIBMTP_FILETYPE_AAC;
+    if (std.ascii.endsWithIgnoreCase(name, ".flac")) return c.LIBMTP_FILETYPE_FLAC;
+    return c.LIBMTP_FILETYPE_UNKNOWN;
+}
+
+fn isAudioFile(name: []const u8) bool {
+    return guessFileType(name) != c.LIBMTP_FILETYPE_UNKNOWN;
+}
+
+fn normalizePlaylistFilename(allocator: std.mem.Allocator, value: []const u8) ![]u8 {
+    if (std.ascii.endsWithIgnoreCase(value, ".m3u8")) {
+        return std.fmt.allocPrint(allocator, "{s}.M3U8", .{value[0 .. value.len - 5]});
+    }
+    if (std.ascii.endsWithIgnoreCase(value, ".m3u")) {
+        return std.fmt.allocPrint(allocator, "{s}.M3U", .{value[0 .. value.len - 4]});
+    }
+    return std.fmt.allocPrint(allocator, "{s}.M3U8", .{value});
+}
+
+fn isPlaylistFile(name: []const u8) bool {
+    return std.ascii.endsWithIgnoreCase(name, ".m3u") or std.ascii.endsWithIgnoreCase(name, ".m3u8");
+}
+
+fn statPath(path: []const u8) !std.fs.File.Stat {
+    if (std.fs.path.isAbsolute(path)) {
+        const file = try std.fs.openFileAbsolute(path, .{});
+        defer file.close();
+        return try file.stat();
+    }
+    return std.fs.cwd().statFile(path);
+}
+
+fn cString(ptr: ?[*:0]const u8) []const u8 {
+    return if (ptr) |s| std.mem.span(s) else "(unknown)";
+}
+
+fn withDevice(stdout: anytype, stderr: anytype, comptime func: anytype) !void {
+    try withDeviceAndArgs(&.{}, stdout, stderr, func);
+}
+
+fn withDeviceAndArgs(args: []const []const u8, stdout: anytype, stderr: anytype, comptime func: anytype) !void {
+    const maybe_device = openFirstDevice();
+    if (maybe_device == null) {
+        try stderr.writeAll("No Garmin/MTP device found.\n");
+        return error.NoDevice;
+    }
+    const device = maybe_device.?;
+    defer c.LIBMTP_Release_Device(device);
+    try func(device, args, stdout, stderr);
+}
+
+fn withDeviceAndAllocArgs(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    stdout: anytype,
+    stderr: anytype,
+    comptime func: anytype,
+) !void {
+    const maybe_device = openFirstDevice();
+    if (maybe_device == null) {
+        try stderr.writeAll("No Garmin/MTP device found.\n");
+        return error.NoDevice;
+    }
+    const device = maybe_device.?;
+    defer c.LIBMTP_Release_Device(device);
+    try func(allocator, device, args, stdout, stderr);
+}
+
+fn openFirstDevice() ?*c.LIBMTP_mtpdevice_t {
+    var raw_devices: [*c]c.LIBMTP_raw_device_t = null;
+    var count: c_int = 0;
+
+    if (c.LIBMTP_Detect_Raw_Devices(&raw_devices, &count) == c.LIBMTP_ERROR_NONE and raw_devices != null and count > 0) {
+        defer c.LIBMTP_FreeMemory(raw_devices);
+        return c.LIBMTP_Open_Raw_Device(raw_devices);
+    }
+
+    if (raw_devices != null) {
+        c.LIBMTP_FreeMemory(raw_devices);
+    }
+
+    return c.LIBMTP_Get_First_Device();
+}
+
+test "normalize playlist filename" {
+    const allocator = std.testing.allocator;
+
+    const a = try normalizePlaylistFilename(allocator, "Run Mix");
+    defer allocator.free(a);
+    try std.testing.expectEqualStrings("Run Mix.M3U8", a);
+
+    const b = try normalizePlaylistFilename(allocator, "Run Mix.m3u");
+    defer allocator.free(b);
+    try std.testing.expectEqualStrings("Run Mix.M3U", b);
+}

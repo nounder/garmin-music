@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MTP_DETECT_BIN="${MTP_DETECT_BIN:-/opt/homebrew/bin/mtp-detect}"
+MTP_FILETREE_BIN="${MTP_FILETREE_BIN:-/opt/homebrew/bin/mtp-filetree}"
+MTP_SENDFILE_BIN="${MTP_SENDFILE_BIN:-/opt/homebrew/bin/mtp-sendfile}"
+PLAYLIST_HELPER_SRC="${PLAYLIST_HELPER_SRC:-$ROOT_DIR/playlistctl.c}"
+PLAYLIST_HELPER_BIN="${PLAYLIST_HELPER_BIN:-$ROOT_DIR/.build/playlistctl}"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  garmin-music doctor
+  garmin-music tree
+  garmin-music music
+  garmin-music tracks
+  garmin-music upload <file> [file...]
+  garmin-music upload --as <remote-name> <file>
+  garmin-music playlist <subcommand> [args...]
+
+Commands:
+  doctor   Verify that an MTP Garmin is visible.
+  tree     Print the full MTP folder tree.
+  music    Print the /Music subtree only.
+  tracks   Print file IDs and names from the /Music folder.
+  upload   Upload one or more local files into /Music.
+  playlist Playlist helpers. `list-files`, `write-file`, and `delete-file` use file-based `.M3U8` playlists in /Music.
+
+Notes:
+  - The Garmin is exposed over MTP, not as a normal mounted disk.
+  - The target folder is /Music.
+  - If you need a different on-watch filename, use: upload --as name.mp3 file.mp3
+  - File-based playlists mirror the watch's advertised MEDIA_PLAYLIST path from GarminDevice.xml.
+EOF
+}
+
+require_bin() {
+  local bin="$1"
+  if [[ ! -x "$bin" ]]; then
+    printf 'Missing required binary: %s\n' "$bin" >&2
+    exit 1
+  fi
+}
+
+doctor() {
+  require_bin "$MTP_DETECT_BIN"
+  "$MTP_DETECT_BIN" 2>&1 | sed -n '1,80p'
+}
+
+tree() {
+  require_bin "$MTP_FILETREE_BIN"
+  "$MTP_FILETREE_BIN"
+}
+
+music_tree_raw() {
+  require_bin "$MTP_FILETREE_BIN"
+  "$MTP_FILETREE_BIN" | awk '
+    /^([0-9]+) Music$/ { printing=1 }
+    printing { print }
+    printing && /^([0-9]+) (Audiobooks|Podcasts)$/ { exit }
+  ' | sed '$d'
+}
+
+music_tree() {
+  music_tree_raw
+}
+
+tracks() {
+  music_tree_raw | awk '
+    /^[[:space:]]+[0-9]+ / {
+      id = $1
+      $1 = ""
+      sub(/^[[:space:]]+/, "", $0)
+      print id " " $0
+    }
+  '
+}
+
+build_playlist_helper() {
+  mkdir -p "$(dirname "$PLAYLIST_HELPER_BIN")"
+
+  if [[ ! -x "$PLAYLIST_HELPER_BIN" || "$PLAYLIST_HELPER_SRC" -nt "$PLAYLIST_HELPER_BIN" ]]; then
+    cc -O2 -Wall -Wextra \
+      -I/opt/homebrew/include \
+      "$PLAYLIST_HELPER_SRC" \
+      -L/opt/homebrew/lib \
+      -lmtp -lusb-1.0 \
+      -o "$PLAYLIST_HELPER_BIN"
+  fi
+}
+
+playlist() {
+  build_playlist_helper
+  "$PLAYLIST_HELPER_BIN" "$@"
+}
+
+upload_one() {
+  local local_file="$1"
+  local remote_name="${2:-}"
+  local source_path="$local_file"
+  local tmp_dir=""
+
+  if [[ ! -f "$local_file" ]]; then
+    printf 'Not a file: %s\n' "$local_file" >&2
+    exit 1
+  fi
+
+  if [[ -n "$remote_name" ]]; then
+    tmp_dir="$(mktemp -d /tmp/garmin-music.XXXXXX)"
+    cp "$local_file" "$tmp_dir/$remote_name"
+    source_path="$tmp_dir/$remote_name"
+  fi
+
+  printf 'Uploading %s -> /Music\n' "$source_path"
+  "$MTP_SENDFILE_BIN" "$source_path" /Music
+
+  if [[ -n "$tmp_dir" ]]; then
+    rm -rf "$tmp_dir"
+  fi
+}
+
+upload() {
+  require_bin "$MTP_SENDFILE_BIN"
+
+  if [[ "${1:-}" == "--as" ]]; then
+    if [[ $# -ne 3 ]]; then
+      usage
+      exit 1
+    fi
+    upload_one "$3" "$2"
+    return
+  fi
+
+  if [[ $# -lt 1 ]]; then
+    usage
+    exit 1
+  fi
+
+  local file
+  for file in "$@"; do
+    upload_one "$file"
+  done
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    doctor)
+      shift
+      doctor "$@"
+      ;;
+    tree)
+      shift
+      tree "$@"
+      ;;
+    music)
+      shift
+      music_tree "$@"
+      ;;
+    tracks)
+      shift
+      tracks "$@"
+      ;;
+    upload)
+      shift
+      upload "$@"
+      ;;
+    playlist)
+      shift
+      playlist "$@"
+      ;;
+    ""|-h|--help|help)
+      usage
+      ;;
+    *)
+      printf 'Unknown command: %s\n\n' "$cmd" >&2
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

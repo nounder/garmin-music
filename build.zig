@@ -5,6 +5,7 @@ const libmtp_version = "1.1.23";
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const libmtp_info_logs = b.option(bool, "libmtp-info-logs", "Enable noisy libmtp LIBMTP_INFO stdout logging") orelse false;
 
     const libusb_dep = b.dependency("libusb", .{});
     const libmtp_dep = b.dependency("libmtp", .{});
@@ -13,8 +14,10 @@ pub fn build(b: *std.Build) void {
     const libmtp_config = generated.add("libmtp/config.h", mtpConfigHeader());
     const libmtp_endian = generated.add("libmtp/gphoto2-endian.h", mtpEndianHeader());
     const libmtp_stdint = generated.add("libmtp/_stdint.h", mtpStdintHeader());
+    const libmtp_util = generated.add("libmtp/util.h", mtpUtilHeader(libmtp_info_logs));
     _ = libmtp_endian;
     _ = libmtp_stdint;
+    _ = libmtp_util;
 
     const libmtp_public_h = b.addConfigHeader(.{
         .style = .{ .autoconf_at = libmtp_dep.path("src/libmtp.h.in") },
@@ -153,8 +156,8 @@ fn buildLibmtp(
         }),
     });
 
-    lib.addIncludePath(mtp_dep.path("src"));
     lib.addIncludePath(generated_include_dir);
+    lib.addIncludePath(mtp_dep.path("src"));
     lib.addIncludePath(libusb_dep.path("libusb"));
     lib.addConfigHeader(public_header);
     lib.linkLibrary(libusb);
@@ -247,6 +250,73 @@ fn mtpEndianHeader() []const u8 {
         \\static inline uint16_t be16atoh(const void *a) { uint16_t v; memcpy(&v, a, sizeof(v)); return be16toh(v); }
         \\static inline uint32_t be32atoh(const void *a) { uint32_t v; memcpy(&v, a, sizeof(v)); return be32toh(v); }
         \\static inline uint64_t be64atoh(const void *a) { uint64_t v; memcpy(&v, a, sizeof(v)); return be64toh(v); }
+        \\
+        \\#endif
+        \\
+    ;
+}
+
+fn mtpUtilHeader(enable_info_logs: bool) []const u8 {
+    if (enable_info_logs) {
+        return
+            \\#ifndef __MTP__UTIL__H
+            \\#define __MTP__UTIL__H
+            \\#include "config.h"
+            \\
+            \\void data_dump(FILE *f, void *buf, uint32_t nbytes);
+            \\void data_dump_ascii(FILE *f, void *buf, uint32_t n, uint32_t dump_boundry);
+            \\#ifndef HAVE_STRNDUP
+            \\char *strndup(const char *s, size_t n);
+            \\#endif
+            \\void device_unknown(const int dev_number, const int id_vendor, const int id_product);
+            \\
+            \\#define LIBMTP_INFO(format, args...) \
+            \\  do { \
+            \\    if (LIBMTP_debug != 0) \
+            \\      fprintf(stdout, "LIBMTP %s[%d]: " format, __FUNCTION__, __LINE__, ##args); \
+            \\    else \
+            \\      fprintf(stdout, format, ##args); \
+            \\  } while (0)
+            \\
+            \\#define LIBMTP_ERROR(format, args...) \
+            \\  do { \
+            \\    if (LIBMTP_debug != 0) \
+            \\      fprintf(stderr, "LIBMTP %s[%d]: " format, __FUNCTION__, __LINE__, ##args); \
+            \\    else \
+            \\      fprintf(stderr, format, ##args); \
+            \\  } while (0)
+            \\
+            \\#endif
+            \\
+        ;
+    }
+
+    return
+        \\#ifndef __MTP__UTIL__H
+        \\#define __MTP__UTIL__H
+        \\#include "config.h"
+        \\
+        \\void data_dump(FILE *f, void *buf, uint32_t nbytes);
+        \\void data_dump_ascii(FILE *f, void *buf, uint32_t n, uint32_t dump_boundry);
+        \\#ifndef HAVE_STRNDUP
+        \\char *strndup(const char *s, size_t n);
+        \\#endif
+        \\void device_unknown(const int dev_number, const int id_vendor, const int id_product);
+        \\
+        \\/* Upstream libmtp routes LIBMTP_INFO directly to stdout even with debug
+        \\ * level 0, which makes normal CLI use noisy on Garmin devices. Keep error
+        \\ * logging intact and make info logging opt-in via -Dlibmtp-info-logs=true. */
+        \\#define LIBMTP_INFO(format, args...) \
+        \\  do { \
+        \\  } while (0)
+        \\
+        \\#define LIBMTP_ERROR(format, args...) \
+        \\  do { \
+        \\    if (LIBMTP_debug != 0) \
+        \\      fprintf(stderr, "LIBMTP %s[%d]: " format, __FUNCTION__, __LINE__, ##args); \
+        \\    else \
+        \\      fprintf(stderr, format, ##args); \
+        \\  } while (0)
         \\
         \\#endif
         \\

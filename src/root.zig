@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const mtp_log = @import("mtp_log.zig");
 
 pub const c = @cImport({
     @cInclude("stdlib.h");
@@ -12,26 +13,46 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, stdout: anyty
         return 0;
     }
 
+    // Parse global flags before the subcommand
+    var cmd_start: usize = 1;
+    while (cmd_start < args.len) {
+        if (std.mem.eql(u8, args[cmd_start], "-v") or std.mem.eql(u8, args[cmd_start], "--verbose")) {
+            mtp_log.setHandler(stderrLogHandler);
+            cmd_start += 1;
+        } else break;
+    }
+
+    if (cmd_start >= args.len) {
+        try printUsage(stdout);
+        return 0;
+    }
+
     c.LIBMTP_Init();
 
-    if (std.mem.eql(u8, args[1], "doctor")) {
+    const sub_args = args[cmd_start + 1 ..];
+
+    if (std.mem.eql(u8, args[cmd_start], "doctor")) {
         try cmdDoctor(stdout, stderr);
         return 0;
     }
-    if (std.mem.eql(u8, args[1], "track")) {
-        try cmdTrack(args[2..], stdout, stderr);
+    if (std.mem.eql(u8, args[cmd_start], "info")) {
+        try withDevice(.cached, stdout, stderr, cmdInfo);
         return 0;
     }
-    if (std.mem.eql(u8, args[1], "upload")) {
-        try withDeviceAndAllocArgs(.cached, allocator, args[2..], stdout, stderr, cmdUpload);
+    if (std.mem.eql(u8, args[cmd_start], "track")) {
+        try cmdTrack(sub_args, stdout, stderr);
         return 0;
     }
-    if (std.mem.eql(u8, args[1], "playlist")) {
-        try cmdPlaylist(allocator, args[2..], stdout, stderr);
+    if (std.mem.eql(u8, args[cmd_start], "upload")) {
+        try withDeviceAndAllocArgs(.cached, allocator, sub_args, stdout, stderr, cmdUpload);
+        return 0;
+    }
+    if (std.mem.eql(u8, args[cmd_start], "playlist")) {
+        try cmdPlaylist(allocator, sub_args, stdout, stderr);
         return 0;
     }
 
-    try stderr.print("Unknown command: {s}\n\n", .{args[1]});
+    try stderr.print("Unknown command: {s}\n\n", .{args[cmd_start]});
     try printUsage(stdout);
     return 1;
 }
@@ -40,6 +61,7 @@ fn printUsage(stdout: anytype) !void {
     try stdout.writeAll(
         \\Usage:
         \\  garmin-music doctor
+        \\  garmin-music info
         \\  garmin-music track list [-q] [-f <pattern>] [-n]
         \\  garmin-music track delete <file-id|filename|--all>
         \\  garmin-music upload [-p <playlist>] <file> [file...]
@@ -113,6 +135,141 @@ fn cmdDoctor(stdout: anytype, stderr: anytype) !void {
     try stdout.print("Manufacturer: {s}\n", .{cString(manufacturer_ptr)});
     try stdout.print("Model: {s}\n", .{cString(model_ptr)});
     try stdout.print("Version: {s}\n", .{cString(version_ptr)});
+}
+
+fn cmdInfo(device: *c.LIBMTP_mtpdevice_t, _: []const []const u8, stdout: anytype, _: anytype) !void {
+    const manufacturer = c.LIBMTP_Get_Manufacturername(device);
+    const model = c.LIBMTP_Get_Modelname(device);
+    const version = c.LIBMTP_Get_Deviceversion(device);
+    const serial = c.LIBMTP_Get_Serialnumber(device);
+    const friendly = c.LIBMTP_Get_Friendlyname(device);
+    defer if (manufacturer != null) c.free(manufacturer);
+    defer if (model != null) c.free(model);
+    defer if (version != null) c.free(version);
+    defer if (serial != null) c.free(serial);
+    defer if (friendly != null) c.free(friendly);
+
+    try stdout.print("Manufacturer:  {s}\n", .{cString(manufacturer)});
+    try stdout.print("Model:         {s}\n", .{cString(model)});
+    try stdout.print("Version:       {s}\n", .{cString(version)});
+    try stdout.print("Serial:        {s}\n", .{cString(serial)});
+    if (friendly != null) try stdout.print("Friendly name: {s}\n", .{cString(friendly)});
+
+    var max_level: u8 = 0;
+    var cur_level: u8 = 0;
+    if (c.LIBMTP_Get_Batterylevel(device, &max_level, &cur_level) == 0) {
+        try stdout.print("Battery:       {d}%\n", .{cur_level});
+    }
+
+    if (c.LIBMTP_Get_Storage(device, c.LIBMTP_STORAGE_SORTBY_NOTSORTED) == 0) {
+        var storage: ?*c.LIBMTP_devicestorage_t = device.*.storage;
+        while (storage) |s| : (storage = s.*.next) {
+            const desc = cString(s.*.StorageDescription);
+            const used = s.*.MaxCapacity - s.*.FreeSpaceInBytes;
+            try stdout.print("\nStorage: {s}\n", .{desc});
+            try stdout.writeAll("  Total: ");
+            try printSize(stdout, s.*.MaxCapacity);
+            try stdout.writeAll("\n  Used:  ");
+            try printSize(stdout, used);
+            try stdout.writeAll("\n  Free:  ");
+            try printSize(stdout, s.*.FreeSpaceInBytes);
+            try stdout.writeAll("\n");
+        }
+    }
+
+    // Build folder_id -> name map from folder tree
+    const folders = c.LIBMTP_Get_Folder_List(device);
+    defer if (folders != null) c.LIBMTP_destroy_folder_t(folders);
+
+    // Scan all files, bucket by folder + extension
+    var files = listMusicEntries(device);
+    defer destroyFileList(files);
+
+    const Bucket = struct { count: u32, bytes: u64 };
+    var by_folder = std.StringHashMap(Bucket).init(std.heap.c_allocator);
+    defer by_folder.deinit();
+    var by_ext = std.StringHashMap(Bucket).init(std.heap.c_allocator);
+    defer by_ext.deinit();
+    var total_files: u32 = 0;
+    var total_bytes: u64 = 0;
+
+    while (files) |file| : (files = file.next) {
+        const name = cString(file.filename);
+        const size = file.filesize;
+        total_files += 1;
+        total_bytes += size;
+
+        // By folder
+        const folder_name = folderNameById(folders, file.parent_id) orelse "/";
+        by_folder.ensureUnusedCapacity(1) catch break;
+        const fg = by_folder.getOrPutAssumeCapacity(folder_name);
+        if (fg.found_existing) {
+            fg.value_ptr.count += 1;
+            fg.value_ptr.bytes += size;
+        } else {
+            fg.value_ptr.* = .{ .count = 1, .bytes = size };
+        }
+
+        // By extension
+        const ext = if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| name[dot..] else "(none)";
+        by_ext.ensureUnusedCapacity(1) catch break;
+        const eg = by_ext.getOrPutAssumeCapacity(ext);
+        if (eg.found_existing) {
+            eg.value_ptr.count += 1;
+            eg.value_ptr.bytes += size;
+        } else {
+            eg.value_ptr.* = .{ .count = 1, .bytes = size };
+        }
+    }
+
+    try stdout.print("\nFiles: {d} (", .{total_files});
+    try printSize(stdout, total_bytes);
+    try stdout.writeAll(")\n");
+
+    if (by_folder.count() > 0) {
+        try stdout.writeAll("\nBy folder:\n");
+        var fit = by_folder.iterator();
+        while (fit.next()) |entry| {
+            try stdout.print("  /{s}: {d} files, ", .{ entry.key_ptr.*, entry.value_ptr.count });
+            try printSize(stdout, entry.value_ptr.bytes);
+            try stdout.writeAll("\n");
+        }
+    }
+
+    if (by_ext.count() > 0) {
+        try stdout.writeAll("\nBy type:\n");
+        var eit = by_ext.iterator();
+        while (eit.next()) |entry| {
+            try stdout.print("  {s}: {d} files, ", .{ entry.key_ptr.*, entry.value_ptr.count });
+            try printSize(stdout, entry.value_ptr.bytes);
+            try stdout.writeAll("\n");
+        }
+    }
+}
+
+const HumanSize = struct {
+    value: u64,
+    unit: []const u8,
+};
+
+fn humanSize(bytes: u64) HumanSize {
+    if (bytes >= 1024 * 1024) return .{ .value = bytes / (1024 * 1024), .unit = "MB" };
+    if (bytes >= 1024) return .{ .value = bytes / 1024, .unit = "KB" };
+    return .{ .value = bytes, .unit = "B" };
+}
+
+fn printSize(stdout: anytype, bytes: u64) !void {
+    const h = humanSize(bytes);
+    try stdout.print("{d} {s}", .{ h.value, h.unit });
+}
+
+fn folderNameById(root: ?*c.LIBMTP_folder_t, id: u32) ?[]const u8 {
+    var current = root;
+    while (current) |node| : (current = node.*.sibling) {
+        if (node.*.folder_id == id and node.*.name != null) return cString(node.*.name);
+        if (folderNameById(node.*.child, id)) |found| return found;
+    }
+    return null;
 }
 
 fn diagnoseMtpFailure(stdout: anytype, stderr: anytype) !void {
@@ -905,6 +1062,17 @@ fn openFirstDevice(mode: DeviceCacheMode) ?*c.LIBMTP_mtpdevice_t {
     }
 
     return if (mode == .cached) c.LIBMTP_Get_First_Device() else null;
+}
+
+fn stderrLogHandler(level: mtp_log.Level, msg: [*:0]const u8) void {
+    const prefix: []const u8 = switch (level) {
+        .info => "mtp info: ",
+        .err => "mtp error: ",
+    };
+    const slice = std.mem.span(msg);
+    // Trim trailing newline from libmtp messages
+    const trimmed = std.mem.trimRight(u8, slice, "\n");
+    std.debug.print("{s}{s}\n", .{ prefix, trimmed });
 }
 
 test "normalize playlist filename" {

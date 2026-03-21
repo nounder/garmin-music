@@ -14,10 +14,8 @@ pub fn build(b: *std.Build) void {
     const libmtp_config = generated.add("libmtp/config.h", mtpConfigHeader());
     const libmtp_endian = generated.add("libmtp/gphoto2-endian.h", mtpEndianHeader());
     const libmtp_stdint = generated.add("libmtp/_stdint.h", mtpStdintHeader());
-    const libmtp_util = generated.add("libmtp/util.h", mtpUtilHeader(libmtp_info_logs));
     _ = libmtp_endian;
     _ = libmtp_stdint;
-    _ = libmtp_util;
 
     const libmtp_public_h = b.addConfigHeader(.{
         .style = .{ .autoconf_at = libmtp_dep.path("src/libmtp.h.in") },
@@ -27,7 +25,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const libusb = buildLibusb(b, libusb_dep, target, optimize);
-    const libmtp = buildLibmtp(b, libmtp_dep, libusb_dep, libusb, generated, libmtp_config.dirname(), libmtp_public_h, target, optimize);
+    const libmtp = buildLibmtp(b, libmtp_dep, libusb_dep, libusb, libmtp_config.dirname(), libmtp_public_h, target, optimize, libmtp_info_logs);
 
     const lib_mod = b.addModule("garmin_music", .{
         .root_source_file = b.path("src/root.zig"),
@@ -138,14 +136,12 @@ fn buildLibmtp(
     mtp_dep: *std.Build.Dependency,
     libusb_dep: *std.Build.Dependency,
     libusb: *std.Build.Step.Compile,
-    generated: *std.Build.Step.WriteFile,
     generated_include_dir: std.Build.LazyPath,
     public_header: *std.Build.Step.ConfigHeader,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    info_logs: bool,
 ) *std.Build.Step.Compile {
-    _ = generated;
-
     const lib = b.addLibrary(.{
         .name = "mtp",
         .linkage = .static,
@@ -163,6 +159,14 @@ fn buildLibmtp(
     lib.linkLibrary(libusb);
     lib.root_module.linkSystemLibrary("iconv", .{});
 
+    // util.h unconditionally #defines LIBMTP_INFO/LIBMTP_ERROR. The only way
+    // to override them is -include of a header that #undefs after util.h's guard.
+    // We use -include with the generated include dir already on the search path.
+    const mtp_c_flags: []const []const u8 = if (info_logs)
+        &.{}
+    else
+        &.{ "-include", "src/libmtp_quiet.h" };
+
     lib.addCSourceFiles(.{
         .root = mtp_dep.path("src"),
         .files = &.{
@@ -173,6 +177,7 @@ fn buildLibmtp(
             "ptp.c",
             "libusb1-glue.c",
         },
+        .flags = mtp_c_flags,
     });
 
     return lib;
@@ -256,69 +261,3 @@ fn mtpEndianHeader() []const u8 {
     ;
 }
 
-fn mtpUtilHeader(enable_info_logs: bool) []const u8 {
-    if (enable_info_logs) {
-        return
-            \\#ifndef __MTP__UTIL__H
-            \\#define __MTP__UTIL__H
-            \\#include "config.h"
-            \\
-            \\void data_dump(FILE *f, void *buf, uint32_t nbytes);
-            \\void data_dump_ascii(FILE *f, void *buf, uint32_t n, uint32_t dump_boundry);
-            \\#ifndef HAVE_STRNDUP
-            \\char *strndup(const char *s, size_t n);
-            \\#endif
-            \\void device_unknown(const int dev_number, const int id_vendor, const int id_product);
-            \\
-            \\#define LIBMTP_INFO(format, args...) \
-            \\  do { \
-            \\    if (LIBMTP_debug != 0) \
-            \\      fprintf(stdout, "LIBMTP %s[%d]: " format, __FUNCTION__, __LINE__, ##args); \
-            \\    else \
-            \\      fprintf(stdout, format, ##args); \
-            \\  } while (0)
-            \\
-            \\#define LIBMTP_ERROR(format, args...) \
-            \\  do { \
-            \\    if (LIBMTP_debug != 0) \
-            \\      fprintf(stderr, "LIBMTP %s[%d]: " format, __FUNCTION__, __LINE__, ##args); \
-            \\    else \
-            \\      fprintf(stderr, format, ##args); \
-            \\  } while (0)
-            \\
-            \\#endif
-            \\
-        ;
-    }
-
-    return
-        \\#ifndef __MTP__UTIL__H
-        \\#define __MTP__UTIL__H
-        \\#include "config.h"
-        \\
-        \\void data_dump(FILE *f, void *buf, uint32_t nbytes);
-        \\void data_dump_ascii(FILE *f, void *buf, uint32_t n, uint32_t dump_boundry);
-        \\#ifndef HAVE_STRNDUP
-        \\char *strndup(const char *s, size_t n);
-        \\#endif
-        \\void device_unknown(const int dev_number, const int id_vendor, const int id_product);
-        \\
-        \\/* Upstream libmtp routes LIBMTP_INFO directly to stdout even with debug
-        \\ * level 0, which makes normal CLI use noisy on Garmin devices. Keep error
-        \\ * logging intact and make info logging opt-in via -Dlibmtp-info-logs=true. */
-        \\#define LIBMTP_INFO(format, args...) \
-        \\  do { \
-        \\  } while (0)
-        \\
-        \\#define LIBMTP_ERROR(format, args...) \
-        \\  do { \
-        \\    if (LIBMTP_debug != 0) \
-        \\      fprintf(stderr, "LIBMTP %s[%d]: " format, __FUNCTION__, __LINE__, ##args); \
-        \\    else \
-        \\      fprintf(stderr, format, ##args); \
-        \\  } while (0)
-        \\
-        \\#endif
-        \\
-    ;
-}
